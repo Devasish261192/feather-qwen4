@@ -1,6 +1,6 @@
 # feather-qwen4
 
-A zero-dependency, pure-C `mmap`-streaming runner for **Qwen4-35B-A3B (`Q4_K_M`, ~37.3 GB)** built to run smoothly on constrained Windows laptops (16 GB RAM + NVMe SSD) with fast startup (`~0.19 s` load) and `~4 tok/s` decode.
+A zero-dependency, pure-C `mmap`-streaming runner for **Qwen4-35B-A3B (`Q4_K_M`, ~37.3 GB)** built to run smoothly on constrained Windows laptops (16 GB RAM + NVMe SSD) with instant startup (`~0.11–0.14 s` load) and up to **`~7.0 tok/s` prefill / `~5.7 tok/s` decode** (`--threads 8`).
 
 ---
 
@@ -48,7 +48,7 @@ Double-click **`run.bat`** in the same folder:
 * Press **Enter** to use the default prompt and token count, or type your own.
 * Or run from a terminal with direct arguments:
   ```bat
-  run.bat --prompt "Explain gravity in one sentence." --max-tokens 64
+  run.bat --prompt "Explain gravity in one sentence." --max-tokens 64 --threads 8
   ```
 
 ---
@@ -72,9 +72,9 @@ Double-click **`run.bat`** in the same folder:
 
 ## What Code Is Inside `feather-qwen4/`
 
-* **`qwen4_v2.c`:** Pure-C inference loop implementing Qwen4-35B-A3B's hybrid architecture (Gated DeltaNet linear-attention layers, sparse/full attention with RoPE, Hyper-Connections `hc_width`, PLE n-gram layer, 256-expert MoE routing top-8 + shared expert, and CLI argument parsing).
+* **`qwen4_v2.c`:** Pure-C inference loop implementing Qwen4-35B-A3B's hybrid architecture (Gated DeltaNet linear-attention layers, sparse/full attention with RoPE, Hyper-Connections `hc_width`, PLE n-gram layer, batched MoE prefill + fused single-region OpenMP decode for 256-expert top-8 routing + shared expert, and CLI argument parsing).
 * **`gguf_mmap.h`:** Zero-copy Windows/POSIX memory-mapped (`mmap` / `MapViewOfFile`) GGUF v3 reader that indexes all metadata KVs and 912 tensors directly from disk so Windows pages weights on demand within constrained RAM.
-* **`quants_avx2.h`:** Fast CPU math kernels using **AVX2 / FMA** intrinsics and **OpenMP** multithreading for `Q4_K`, `Q5_0`, `Q6_K`, `Q8_0`, `F16`, and `BF16` matrix-vector products.
+* **`quants_avx2.h`:** Fast CPU math kernels using **AVX2 / FMA** intrinsics, weight-row reuse across batched tokens (`S > 1`), and **OpenMP** multithreading for `Q4_K`, `Q5_0`, `Q6_K`, `Q8_0`, `F16`, and `BF16` matrix-vector products.
 * **`tokenizer.h`:** Standalone BPE tokenizer that reads vocabulary, merges, and special tokens directly from the GGUF header (no external `tokenizer.json` required).
 * **`build.bat`:** Builds `qwen4_v2.exe` with MSVC (`cl /O2 /arch:AVX2 /openmp`).
 
