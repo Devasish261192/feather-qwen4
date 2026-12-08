@@ -80,12 +80,18 @@ if errorlevel 1 (
     echo huggingface_hub is already installed in .venv.
 )
 
-:: 3. Check if models\ and Qwen4-35B-A3B-Q4_K_M.gguf already exist
+:: 3. Check if models\ and harness\ exist, and check Qwen4-35B-A3B-Q4_K_M.gguf
 if not exist "%~dp0models" (
     echo [4/6] Creating .\models\ folder...
     mkdir "%~dp0models"
 ) else (
     echo [4/6] .\models\ folder exists.
+)
+if not exist "%~dp0harness" (
+    echo       Creating .\harness\ folder...
+    mkdir "%~dp0harness"
+) else (
+    echo       .\harness\ folder exists.
 )
 
 if exist "%~dp0models\Qwen4-35B-A3B-Q4_K_M.gguf" (
