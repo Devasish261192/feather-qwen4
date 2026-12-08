@@ -329,13 +329,14 @@ static void matmul_q(float *out, const float *x, const void *w_data, int w_type,
             out[n] = vec_dot_row(wp + (size_t)n * rbytes, w_type, x, K);
         }
     } else {
-        int total = S * N;
-        int idx;
-        #pragma omp parallel for schedule(static) if(total >= 64)
-        for (idx = 0; idx < total; idx++) {
-            int s = idx / N;
-            int n = idx % N;
-            out[(int64_t)s * N + n] = vec_dot_row(wp + (size_t)n * rbytes, w_type, x + (int64_t)s * K, K);
+        /* Read each weight row once from RAM/NVMe and reuse across all S tokens */
+        int n;
+        #pragma omp parallel for schedule(static) if(N >= 64)
+        for (n = 0; n < N; n++) {
+            const void *w_row = wp + (size_t)n * rbytes;
+            for (int s = 0; s < S; s++) {
+                out[(int64_t)s * N + n] = vec_dot_row(w_row, w_type, x + (int64_t)s * K, K);
+            }
         }
     }
 }

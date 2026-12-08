@@ -480,70 +480,174 @@ static void attention_forward(model_t *m, int layer, const float *x, int S, int 
     free(qp); free(kp); free(vp); free(iq); free(ik); free(heads); free(pool); free(sel);
 }
 
+static void moe_select_topk(const float *logits, int E, int K, int *idx_out, float *gates_out) {
+    float *probs = (float *)malloc((size_t)E * sizeof(float));
+    float mx = logits[0];
+    for (int e = 1; e < E; e++) if (logits[e] > mx) mx = logits[e];
+    for (int e = 0; e < E; e++) probs[e] = expf(logits[e] - mx);
+
+    float val[16];
+    for (int z = 0; z < K; z++) {
+        int best = -1; float bv = -1.0f;
+        for (int e = 0; e < E; e++) {
+            int used = 0;
+            for (int j = 0; j < z; j++) if (idx_out[j] == e) { used = 1; break; }
+            if (!used && probs[e] > bv) { bv = probs[e]; best = e; }
+        }
+        idx_out[z] = best;
+        val[z] = probs[best];
+    }
+    double top = 0.0;
+    for (int z = 0; z < K; z++) top += val[z];
+    for (int z = 0; z < K; z++) gates_out[z] = (float)(val[z] / top);
+    free(probs);
+}
+
 static void moe_forward(model_t *m, int layer, const float *x, int S, float *out) {
     const layer_t *l = &m->L[layer];
     int H = m->hidden, E = m->experts, K = m->topk, I = m->inter, SI = m->shared_inter;
-    float *logits = (float *)malloc((size_t)E * sizeof(float));
-    float *sg     = (float *)malloc((size_t)SI * sizeof(float));
-    float *su     = (float *)malloc((size_t)SI * sizeof(float));
-    float *sh     = (float *)malloc((size_t)SI * sizeof(float));
-    float *shared = (float *)malloc((size_t)H * sizeof(float));
-    float *eg     = (float *)malloc((size_t)I * sizeof(float));
-    float *eu     = (float *)malloc((size_t)I * sizeof(float));
-    float *eh     = (float *)malloc((size_t)I * sizeof(float));
-    float *eo     = (float *)malloc((size_t)H * sizeof(float));
 
-    for (int s = 0; s < S; s++) {
-        const float *xs = x + (int64_t)s * H;
-        float *ys = out + (int64_t)s * H;
-        memset(ys, 0, (size_t)H * sizeof(float));
+    if (S == 1) {
+        float *logits = (float *)malloc((size_t)E * sizeof(float));
+        float *sh     = (float *)malloc((size_t)SI * sizeof(float));
+        float *eh     = (float *)malloc((size_t)I * sizeof(float));
 
-        matmul_q(logits, xs, l->router.data, l->router.type, 1, H, E);
-        float mx = logits[0];
-        for (int e = 1; e < E; e++) if (logits[e] > mx) mx = logits[e];
-        double all = 0.0;
-        for (int e = 0; e < E; e++) { logits[e] = expf(logits[e] - mx); all += logits[e]; }
+        matmul_q(logits, x, l->router.data, l->router.type, 1, H, E);
+        int idx[16]; float gates[16];
+        moe_select_topk(logits, E, K, idx, gates);
+        float sh_gate_val = sigmoid_f(vec_dot_f32_avx2(x, l->sh_gate, H));
 
-        int idx[16]; float val[16];
-        for (int z = 0; z < K; z++) {
-            int best = -1; float bv = -1.0f;
-            for (int e = 0; e < E; e++) {
-                int used = 0;
-                for (int j = 0; j < z; j++) if (idx[j] == e) { used = 1; break; }
-                if (!used && logits[e] > bv) { bv = logits[e]; best = e; }
+        size_t sh_g_rb = ggml_row_bytes(l->sh_g.type, H);
+        size_t sh_u_rb = ggml_row_bytes(l->sh_u.type, H);
+        size_t sh_d_rb = ggml_row_bytes(l->sh_d.type, SI);
+        size_t g_rb    = ggml_row_bytes(l->gate_exps_type, H);
+        size_t u_rb    = ggml_row_bytes(l->up_exps_type, H);
+        size_t d_rb    = ggml_row_bytes(l->down_exps_type, I);
+
+        const uint8_t *sh_gp = (const uint8_t *)l->sh_g.data;
+        const uint8_t *sh_up = (const uint8_t *)l->sh_u.data;
+        const uint8_t *sh_dp = (const uint8_t *)l->sh_d.data;
+
+        #pragma omp parallel
+        {
+            int j, d;
+            /* Shared expert: fused gate + up + silu */
+            #pragma omp for schedule(static)
+            for (j = 0; j < SI; j++) {
+                float gv = vec_dot_row(sh_gp + (size_t)j * sh_g_rb, l->sh_g.type, x, H);
+                float uv = vec_dot_row(sh_up + (size_t)j * sh_u_rb, l->sh_u.type, x, H);
+                sh[j] = silu_f(gv) * uv;
             }
-            idx[z] = best;
-            val[z] = logits[best];
-        }
-        double top = 0.0;
-        for (int z = 0; z < K; z++) top += val[z];
-        float gates[16];
-        for (int z = 0; z < K; z++) gates[z] = (float)(val[z] / top);
+            /* Shared expert: down -> initialize out[d] */
+            #pragma omp for schedule(static)
+            for (d = 0; d < H; d++) {
+                out[d] = sh_gate_val * vec_dot_row(sh_dp + (size_t)d * sh_d_rb, l->sh_d.type, sh, SI);
+            }
+            /* Routed experts: fused gate + up + silu, then down accumulate */
+            for (int z = 0; z < K; z++) {
+                int e = idx[z];
+                float gz = gates[z];
+                const uint8_t *gp = (const uint8_t *)l->gate_exps + (size_t)e * l->gate_exp_bytes;
+                const uint8_t *up = (const uint8_t *)l->up_exps   + (size_t)e * l->up_exp_bytes;
+                const uint8_t *dp = (const uint8_t *)l->down_exps + (size_t)e * l->down_exp_bytes;
 
-        /* Shared expert */
-        matmul_q(sg, xs, l->sh_g.data, l->sh_g.type, 1, H, SI);
-        matmul_q(su, xs, l->sh_u.data, l->sh_u.type, 1, H, SI);
-        for (int j = 0; j < SI; j++) sh[j] = silu_f(sg[j]) * su[j];
-        matmul_q(shared, sh, l->sh_d.data, l->sh_d.type, 1, SI, H);
-        float sh_gate_val = sigmoid_f(vec_dot_f32_avx2(xs, l->sh_gate, H));
-
-        /* Routed experts */
-        for (int z = 0; z < K; z++) {
-            int e = idx[z];
-            const void *g_ptr = l->gate_exps + (size_t)e * l->gate_exp_bytes;
-            const void *u_ptr = l->up_exps   + (size_t)e * l->up_exp_bytes;
-            const void *d_ptr = l->down_exps + (size_t)e * l->down_exp_bytes;
-            matmul_q(eg, xs, g_ptr, l->gate_exps_type, 1, H, I);
-            matmul_q(eu, xs, u_ptr, l->up_exps_type,   1, H, I);
-            for (int j = 0; j < I; j++) eh[j] = silu_f(eg[j]) * eu[j];
-            matmul_q(eo, eh, d_ptr, l->down_exps_type, 1, I, H);
-            for (int d = 0; d < H; d++) ys[d] += gates[z] * eo[d];
+                #pragma omp for schedule(static)
+                for (j = 0; j < I; j++) {
+                    float gv = vec_dot_row(gp + (size_t)j * g_rb, l->gate_exps_type, x, H);
+                    float uv = vec_dot_row(up + (size_t)j * u_rb, l->up_exps_type,   x, H);
+                    eh[j] = silu_f(gv) * uv;
+                }
+                #pragma omp for schedule(static)
+                for (d = 0; d < H; d++) {
+                    out[d] += gz * vec_dot_row(dp + (size_t)d * d_rb, l->down_exps_type, eh, I);
+                }
+            }
         }
-        for (int d = 0; d < H; d++) ys[d] += sh_gate_val * shared[d];
+
+        free(logits); free(sh); free(eh);
+        return;
     }
 
-    free(logits); free(sg); free(su); free(sh); free(shared);
-    free(eg); free(eu); free(eh); free(eo);
+    /* Batched prefill (S > 1): group tokens by expert so each active expert is read once */
+    float *all_logits = (float *)malloc((size_t)S * E * sizeof(float));
+    float *sg         = (float *)malloc((size_t)S * SI * sizeof(float));
+    float *su         = (float *)malloc((size_t)S * SI * sizeof(float));
+    float *sh         = (float *)malloc((size_t)S * SI * sizeof(float));
+    float *shared     = (float *)malloc((size_t)S * H * sizeof(float));
+
+    matmul_q(all_logits, x, l->router.data, l->router.type, S, H, E);
+
+    /* Shared expert batched across all S tokens */
+    matmul_q(sg, x, l->sh_g.data, l->sh_g.type, S, H, SI);
+    matmul_q(su, x, l->sh_u.data, l->sh_u.type, S, H, SI);
+    for (int64_t j = 0; j < (int64_t)S * SI; j++) sh[j] = silu_f(sg[j]) * su[j];
+    matmul_q(shared, sh, l->sh_d.data, l->sh_d.type, S, SI, H);
+    for (int s = 0; s < S; s++) {
+        float sh_gate_val = sigmoid_f(vec_dot_f32_avx2(x + (int64_t)s * H, l->sh_gate, H));
+        float *ys = out + (int64_t)s * H;
+        const float *sh_s = shared + (int64_t)s * H;
+        for (int d = 0; d < H; d++) ys[d] = sh_gate_val * sh_s[d];
+    }
+
+    /* Route all S tokens and count per-expert assignments */
+    int   *tok_idx   = (int *)malloc((size_t)S * K * sizeof(int));
+    float *tok_gates = (float *)malloc((size_t)S * K * sizeof(float));
+    int   *exp_cnt   = (int *)calloc((size_t)E, sizeof(int));
+    for (int s = 0; s < S; s++) {
+        moe_select_topk(all_logits + (int64_t)s * E, E, K, tok_idx + s * K, tok_gates + s * K);
+        for (int z = 0; z < K; z++) exp_cnt[tok_idx[s * K + z]]++;
+    }
+
+    int   *exp_off  = (int *)malloc((size_t)E * sizeof(int));
+    int   *exp_pos  = (int *)calloc((size_t)E, sizeof(int));
+    int    total_assign = S * K;
+    int   *bin_tok  = (int *)malloc((size_t)total_assign * sizeof(int));
+    float *bin_gate = (float *)malloc((size_t)total_assign * sizeof(float));
+    int off = 0;
+    for (int e = 0; e < E; e++) { exp_off[e] = off; off += exp_cnt[e]; }
+    for (int s = 0; s < S; s++) {
+        for (int z = 0; z < K; z++) {
+            int e = tok_idx[s * K + z];
+            int p = exp_off[e] + exp_pos[e]++;
+            bin_tok[p]  = s;
+            bin_gate[p] = tok_gates[s * K + z];
+        }
+    }
+
+    int max_cnt = 1;
+    for (int e = 0; e < E; e++) if (exp_cnt[e] > max_cnt) max_cnt = exp_cnt[e];
+
+    float *x_exp = (float *)malloc((size_t)max_cnt * H * sizeof(float));
+    float *eg    = (float *)malloc((size_t)max_cnt * I * sizeof(float));
+    float *eu    = (float *)malloc((size_t)max_cnt * I * sizeof(float));
+    float *eh    = (float *)malloc((size_t)max_cnt * I * sizeof(float));
+    float *eo    = (float *)malloc((size_t)max_cnt * H * sizeof(float));
+
+    for (int e = 0; e < E; e++) {
+        int cnt = exp_cnt[e];
+        if (cnt == 0) continue;
+        int base = exp_off[e];
+        for (int c = 0; c < cnt; c++) {
+            memcpy(x_exp + (int64_t)c * H, x + (int64_t)bin_tok[base + c] * H, (size_t)H * sizeof(float));
+        }
+        const void *g_ptr = l->gate_exps + (size_t)e * l->gate_exp_bytes;
+        const void *u_ptr = l->up_exps   + (size_t)e * l->up_exp_bytes;
+        const void *d_ptr = l->down_exps + (size_t)e * l->down_exp_bytes;
+        matmul_q(eg, x_exp, g_ptr, l->gate_exps_type, cnt, H, I);
+        matmul_q(eu, x_exp, u_ptr, l->up_exps_type,   cnt, H, I);
+        for (int64_t j = 0; j < (int64_t)cnt * I; j++) eh[j] = silu_f(eg[j]) * eu[j];
+        matmul_q(eo, eh, d_ptr, l->down_exps_type, cnt, I, H);
+        for (int c = 0; c < cnt; c++) {
+            float *ys = out + (int64_t)bin_tok[base + c] * H;
+            const float *eo_c = eo + (int64_t)c * H;
+            float gz = bin_gate[base + c];
+            for (int d = 0; d < H; d++) ys[d] += gz * eo_c[d];
+        }
+    }
+
+    free(all_logits); free(sg); free(su); free(sh); free(shared);
+    free(tok_idx); free(tok_gates); free(exp_cnt); free(exp_off); free(exp_pos);
+    free(bin_tok); free(bin_gate); free(x_exp); free(eg); free(eu); free(eh); free(eo);
 }
 
 static void model_forward(model_t *m, const int *ids, int S, int pos_base, float *logits_out) {
