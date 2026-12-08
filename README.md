@@ -19,6 +19,7 @@ local_llm/
 ├── run.bat              # Launches feather-qwen4 with .\models\Qwen4-35B-A3B-Q4_K_M.gguf
 ├── LICENSE              # MIT License
 ├── .venv/               # Isolated Python 3.12 virtual environment
+├── harness/             # Reserved for the upcoming Agent Harness
 ├── models/
 │   └── Qwen4-35B-A3B-Q4_K_M.gguf
 └── feather-qwen4/
